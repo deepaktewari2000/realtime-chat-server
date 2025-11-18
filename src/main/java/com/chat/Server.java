@@ -1,220 +1,166 @@
 package com.chat;
+
 import java.io.*;
 import java.net.*;
-import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class Server {
-    private final AtomicInteger idGenerator = new AtomicInteger(0);
-    private final ConcurrentMap<Integer, ClientHandler> clients = new ConcurrentHashMap<>();
-    private final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss");
-    private final int port;
-    private volatile boolean running = true;
-    private final ExecutorService clientExecutor = Executors.newCachedThreadPool();
 
-    public Server(int port) {
-        this.port = port;
-    }
+    private final int port = 1245;
+    private boolean running = true;
+
+    private final Map<Integer, ClientHandler> clients = new ConcurrentHashMap<>();
+    private final ExecutorService pool = Executors.newFixedThreadPool(50);
 
     public void start() {
         try (ServerSocket serverSocket = new ServerSocket(port)) {
-            log("Server started on port " + port);
+            Log.info("Server started on port " + port);
+
             while (running) {
                 Socket socket = serverSocket.accept();
-                int clientId = idGenerator.incrementAndGet();
-                ClientHandler handler = new ClientHandler(clientId, socket);
-                clients.put(clientId, handler);
-                clientExecutor.submit(handler);
+                ClientHandler handler = new ClientHandler(socket);
+                clients.put(handler.id, handler);
+                pool.execute(handler);
             }
-        } catch (IOException e) {
-            log("Server exception: " + e);
-        } finally {
-            stop();
+
+        } catch (Exception e) {
+            Log.error("Server failed", e);
         }
     }
 
-    public void stop() {
-        running = false;
-        clientExecutor.shutdownNow();
-        for (ClientHandler ch : clients.values()) {
-            ch.shutdown();
-        }
-        clients.clear();
-    }
-
-    private void log(String s) {
-        System.out.println(sdf.format(new Date()) + " " + s);
-    }
-
-    private void broadcastToAll(ChatMessage msg) {
-        for (ClientHandler ch : clients.values()) {
-            ch.send(msg);
-        }
-    }
-
-    private boolean sendPrivate(String toUsername, ChatMessage msg) {
-        for (ClientHandler ch : clients.values()) {
-            if (toUsername.equals(ch.getUsername())) {
-                ch.send(msg);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public static void main(String[] args) {
-        int portNumber = 1245;
-        Server server = new Server(portNumber);
-        server.start();
+    private void broadcast(ChatMessage msg) {
+        clients.values().forEach(c -> c.send(msg));
     }
 
     private class ClientHandler implements Runnable {
+
+        private static int ID_GEN = 0;
         private final int id;
         private final Socket socket;
+
         private ObjectInputStream in;
         private ObjectOutputStream out;
         private String username;
-        private final String connectedSince;
 
-        ClientHandler(int id, Socket socket) {
-            this.id = id;
+        ClientHandler(Socket socket) {
+            this.id = ++ID_GEN;
             this.socket = socket;
-            this.connectedSince = new Date().toString();
         }
 
-        public String getUsername() {
-            return username;
-        }
-
+        @Override
         public void run() {
             try {
-                // Create output first to avoid deadlock with clients
+
                 out = new ObjectOutputStream(socket.getOutputStream());
-                in = new ObjectInputStream(socket.getInputStream());
+                in  = new ObjectInputStream(socket.getInputStream());
 
-                // Expect the first object to be a JOINED message or username
-                Object o = in.readObject();
-                if (o instanceof ChatMessage) {
-                    ChatMessage cm = (ChatMessage) o;
-                    if (cm.getType() == ChatMessage.Type.JOINED) {
-                        this.username = cm.getMessage();
+                ChatMessage first = (ChatMessage) in.readObject();
+                String[] parts = first.getMessage().split(":");
+
+                if (parts.length != 2) {
+                    send(new ChatMessage(ChatMessage.Type.MESSAGE, "Invalid format."));
+                    disconnect();
+                    return;
+                }
+
+                String user = parts[0];
+                String pass = parts[1];
+
+                // REGISTER
+                if (first.getType() == ChatMessage.Type.REGISTER) {
+
+                    if (UserStore.register(user, pass)) {
+                        send(new ChatMessage(ChatMessage.Type.MESSAGE,
+                                "Registration successful! Please login again."));
                     } else {
-                        this.username = "User" + id;
+                        send(new ChatMessage(ChatMessage.Type.MESSAGE,
+                                "Username already exists."));
                     }
-                } else if (o instanceof String) {
-                    // backward compatibility if client sends raw username string
-                    this.username = (String) o;
-                } else {
-                    this.username = "User" + id;
+
+                    disconnect();
+                    return;
                 }
 
-                broadcastToAll(new ChatMessage(ChatMessage.Type.JOINED, " *###* " + username + " has joined the chat room. *###* "));
-                log("New connection: " + username + " (id=" + id + ")");
+                // LOGIN
+                if (!UserStore.isValid(user, pass)) {
+                    send(new ChatMessage(ChatMessage.Type.MESSAGE, "Invalid login!"));
+                    disconnect();
+                    return;
+                }
 
-                while (!socket.isClosed()) {
-                    Object obj = in.readObject();
-                    if (!(obj instanceof ChatMessage)) continue;
-                    ChatMessage cm = (ChatMessage) obj;
+                this.username = user;
 
-                    switch (cm.getType()) {
+                send(new ChatMessage(ChatMessage.Type.MESSAGE,
+                        "Login successful! Welcome " + username));
+
+                broadcast(new ChatMessage(ChatMessage.Type.MESSAGE,
+                        " *###* " + username + " joined the chat *###* "));
+
+                Log.info(username + " logged in.");
+
+                // MAIN LOOP
+                while (true) {
+
+                    ChatMessage msg = (ChatMessage) in.readObject();
+
+                    switch (msg.getType()) {
+
                         case MESSAGE:
-                            handleMessage(cm.getMessage());
+                            broadcast(new ChatMessage(ChatMessage.Type.MESSAGE,
+                                    username + ": " + msg.getMessage()));
                             break;
-                        case LOGOUT:
-                            log(username + " requested logout.");
-                            shutdown();
-                            return;
-                        case JOINED:
-                            sendList();
-                            break;
+
                         case TIME:
-                            sendToThis(new ChatMessage(ChatMessage.Type.TIME, "The current time is: " + sdf.format(new Date())));
+                            send(new ChatMessage(ChatMessage.Type.MESSAGE,
+                                    "Current time: " + new Date()));
                             break;
+
                         case NOOFUSERS:
-                            sendToThis(new ChatMessage(ChatMessage.Type.NOOFUSERS, "No. of connected users: " + clients.size()));
+                            send(new ChatMessage(ChatMessage.Type.MESSAGE,
+                                    "Connected users: " + clients.size()));
                             break;
+
                         case GOOGLE:
-                            // instruct clients to open browser locally
-                            broadcastToAll(new ChatMessage(ChatMessage.Type.GOOGLE, username + " requested to open Google."));
+                            broadcast(new ChatMessage(ChatMessage.Type.GOOGLE, username));
                             break;
+
                         case YOUTUBE:
-                            broadcastToAll(new ChatMessage(ChatMessage.Type.YOUTUBE, username + " requested to open YouTube."));
+                            broadcast(new ChatMessage(ChatMessage.Type.YOUTUBE, username));
                             break;
-                        default:
-                            sendToThis(new ChatMessage(ChatMessage.Type.MESSAGE, "Unknown command"));
+
+                        case LOGOUT:
+                            disconnect();
+                            return;
                     }
                 }
-            } catch (EOFException eof) {
-                log(username + " disconnected.");
+
             } catch (Exception e) {
-                log("ClientHandler exception for id=" + id + " : " + e);
-            } finally {
-                shutdown();
+                disconnect();
             }
         }
 
-        private void handleMessage(String raw) {
-            // support private messages with "@username message"
-            if (raw.startsWith("@")) {
-                int space = raw.indexOf(' ');
-                if (space > 1) {
-                    String toUser = raw.substring(1, space);
-                    String msg = username + " (private): " + raw.substring(space + 1);
-                    boolean sent = sendPrivate(toUser, new ChatMessage(ChatMessage.Type.MESSAGE, msg));
-                    if (!sent) {
-                        sendToThis(new ChatMessage(ChatMessage.Type.MESSAGE, " *###* Sorry. No such user exists. *###* "));
-                    }
-                } else {
-                    sendToThis(new ChatMessage(ChatMessage.Type.MESSAGE, "Invalid private message format."));
-                }
-            } else {
-                String msg = username + ": " + raw;
-                broadcastToAll(new ChatMessage(ChatMessage.Type.MESSAGE, msg));
-            }
-        }
-
-        private void sendList() {
-            StringBuilder sb = new StringBuilder();
-            sb.append("List of users connected at ").append(sdf.format(new Date())).append("\n");
-            int i = 1;
-            for (ClientHandler ch : clients.values()) {
-                sb.append(i++).append(") ").append(ch.getUsername()).append(" since ").append(ch.connectedSince).append("\n");
-            }
-            sendToThis(new ChatMessage(ChatMessage.Type.MESSAGE, sb.toString()));
-        }
-
-        public void send(ChatMessage msg) {
-            sendToThis(msg);
-        }
-
-        private void sendToThis(ChatMessage msg) {
-            synchronized (this) {
-                try {
-                    out.writeObject(msg);
-                    out.flush();
-                } catch (IOException e) {
-                    log("Failed to send to " + username + ": " + e);
-                    shutdown();
-                }
-            }
-        }
-
-        public void shutdown() {
+        void send(ChatMessage msg) {
             try {
-                if (!socket.isClosed()) socket.close();
-            } catch (IOException ignored) {}
-            try {
-                if (in != null) in.close();
-            } catch (IOException ignored) {}
-            try {
-                if (out != null) out.close();
-            } catch (IOException ignored) {}
+                out.writeObject(msg);
+                out.flush();
+            } catch (Exception ignored) {}
+        }
+
+        void disconnect() {
+            try { socket.close(); } catch (Exception ignored) {}
 
             clients.remove(id);
-            broadcastToAll(new ChatMessage(ChatMessage.Type.MESSAGE, " *###* " + username + " has left the chat room. *###* "));
-            log("Closed connection for " + username + " (id=" + id + ")");
+
+            if (username != null) {
+                broadcast(new ChatMessage(ChatMessage.Type.MESSAGE,
+                        " *###* " + username + " left the chat *###* "));
+                Log.info(username + " disconnected.");
+            }
         }
+    }
+
+    public static void main(String[] args) {
+        new Server().start();
     }
 }

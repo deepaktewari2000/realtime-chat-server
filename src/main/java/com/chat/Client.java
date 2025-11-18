@@ -1,189 +1,155 @@
 package com.chat;
-import java.net.*;
+
 import java.io.*;
-import java.util.*;
+import java.net.*;
+import java.util.Scanner;
 import java.awt.Desktop;
 import java.net.URI;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ExecutorService;
 
 public class Client {
-    private final ObjectOutputStream sOutput;
-    private final ObjectInputStream sInput;
-    private final Socket socket;
+
+    private Socket socket;
+    private ObjectOutputStream out;
+    private ObjectInputStream in;
+
     private final String server;
     private final int port;
-    private String username;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final String username;
+    private final String password;
+    private final int choice;   // 1 = login, 2 = register
 
-    public Client(String server, int port, String username) throws IOException {
+    public Client(String server, int port, String username, String password, int choice) {
         this.server = server;
         this.port = port;
         this.username = username;
-
-        this.socket = new Socket(server, port);
-
-        // IMPORTANT: create ObjectOutputStream first to avoid deadlock with ObjectInputStream
-        this.sOutput = new ObjectOutputStream(socket.getOutputStream());
-        this.sInput = new ObjectInputStream(socket.getInputStream());
+        this.password = password;
+        this.choice = choice;
     }
 
-    public String getUsername() {
-        return username;
-    }
-
-    private void display(String msg) {
-        System.out.println(msg);
-    }
-
-    public void start() {
-        display("Connected to " + server + ":" + port);
-        // start listener
-        executor.submit(this::listenFromServer);
-
-        // send initial username as a JOINED message
+    public boolean start() {
         try {
-            sendMsg(new ChatMessage(ChatMessage.Type.JOINED, username));
-        } catch (IOException e) {
-            display("Failed to send join message: " + e);
-            shutdown();
+            socket = new Socket(server, port);
+            Log.info("Connected to server");
+
+            out = new ObjectOutputStream(socket.getOutputStream());
+            in  = new ObjectInputStream(socket.getInputStream());
+
+            ChatMessage.Type type = (choice == 2)
+                    ? ChatMessage.Type.REGISTER
+                    : ChatMessage.Type.LOGIN;
+
+            out.writeObject(new ChatMessage(type, username + ":" + password));
+            out.flush();
+
+        } catch (Exception e) {
+            Log.error("Connection error", e);
+            return false;
+        }
+
+        new ServerListener().start();
+        return true;
+    }
+
+    public void send(ChatMessage msg) {
+        try {
+            out.writeObject(msg);
+            out.flush();
+        } catch (Exception e) {
+            Log.error("Send failed", e);
         }
     }
 
-    public void sendMsg(ChatMessage msg) throws IOException {
-        synchronized (sOutput) {
-            sOutput.writeObject(msg);
-            sOutput.flush();
-        }
-    }
+    private class ServerListener extends Thread {
+        public void run() {
+            try {
+                while (true) {
+                    ChatMessage msg = (ChatMessage) in.readObject();
+                    String text = msg.getMessage();
 
-    private void listenFromServer() {
-        try {
-            while (!socket.isClosed()) {
-                Object obj = sInput.readObject();
-                if (!(obj instanceof ChatMessage)) {
-                    display("Received unknown object: " + obj);
-                    continue;
+                    switch (msg.getType()) {
+
+                        case GOOGLE:
+                            open("https://www.google.com");
+                            break;
+
+                        case YOUTUBE:
+                            open("https://www.youtube.com");
+                            break;
+
+                        default:
+                            System.out.println(text);
+
+                            // 🔥 Exit on registration OR invalid login 🔥
+                            if (text.contains("Registration successful")
+                                    || text.contains("already exists")
+                                    || text.contains("Invalid login")) {
+
+                                Log.info("Exiting client after server message.");
+                                try { socket.close(); } catch (Exception ignored) {}
+                                System.exit(0);
+                            }
+                    }
                 }
-                ChatMessage cm = (ChatMessage) obj;
-                handleServerMessage(cm);
+            } catch (Exception e) {
+                Log.error("Server disconnected", e);
             }
-        } catch (EOFException eof) {
-            display("Connection closed by server.");
-        } catch (Exception e) {
-            display("Connection error: " + e);
-        } finally {
-            shutdown();
         }
     }
 
-    private void handleServerMessage(ChatMessage cm) {
-        switch (cm.getType()) {
-            case MESSAGE:
-            case JOINED:
-                System.out.println(cm.getMessage());
-                break;
-            case TIME:
-            case NOOFUSERS:
-                System.out.println(cm.getMessage());
-                break;
-            case GOOGLE:
-                System.out.println("Server asked to open Google. Opening locally...");
-                openBrowser("https://www.google.com");
-                break;
-            case YOUTUBE:
-                System.out.println("Server asked to open YouTube. Opening locally...");
-                openBrowser("https://www.youtube.com");
-                break;
-            case LOGOUT:
-                System.out.println("Received server LOGOUT. Closing.");
-                shutdown();
-                break;
-            default:
-                System.out.println("Unhandled message: " + cm);
-        }
-        System.out.print("> ");
-    }
-
-    private void openBrowser(String url) {
-        try {
-            if (Desktop.isDesktopSupported()) {
-                Desktop.getDesktop().browse(new URI(url));
-            } else {
-                System.out.println("Desktop is not supported on this platform.");
-            }
-        } catch (Exception e) {
-            System.out.println("Failed to open browser: " + e);
-        }
-    }
-
-    public void shutdown() {
-        try {
-            socket.close();
-        } catch (Exception ignored) {}
-        try {
-            sInput.close();
-        } catch (Exception ignored) {}
-        try {
-            sOutput.close();
-        } catch (Exception ignored) {}
-        executor.shutdownNow();
+    private void open(String url) {
+        try { Desktop.getDesktop().browse(new URI(url)); }
+        catch (Exception ignored) {}
     }
 
     public static void main(String[] args) {
-        int portNumber = 1245;
-        String serverAddress = "localhost";
+
         Scanner sc = new Scanner(System.in);
 
-        System.out.println("Enter the username: ");
-        String userName = sc.nextLine();
+        System.out.println("1) Login");
+        System.out.println("2) Register");
+        System.out.print("Choose: ");
 
-        Client client;
-        try {
-            client = new Client(serverAddress, portNumber, userName);
-        } catch (IOException e) {
-            System.out.println("Unable to connect to server: " + e);
-            sc.close();
-            return;
-        }
+        int choice = Integer.parseInt(sc.nextLine());
 
-        client.start();
+        System.out.print("Username: ");
+        String user = sc.nextLine();
 
-        System.out.println("\nWelcome to the ChatBox.");
-        System.out.println("Commands:");
-        System.out.println(" - Type a message and press enter to broadcast.");
-        System.out.println(" - @username message  -> direct message.");
-        System.out.println(" - JOINED  -> list users.");
-        System.out.println(" - LOGOUT  -> logout.");
-        System.out.println(" - TIME, NOOFUSERS, GOOGLE, YOUTUBE");
+        System.out.print("Password: ");
+        String pass = sc.nextLine();
+
+        Client client = new Client("localhost", 1245, user, pass, choice);
+        if (!client.start()) return;
 
         while (true) {
             System.out.print("> ");
             String msg = sc.nextLine();
-            try {
-                if (msg.equalsIgnoreCase("LOGOUT")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.LOGOUT, ""));
-                    break;
-                } else if (msg.equalsIgnoreCase("JOINED")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.JOINED, ""));
-                } else if (msg.equalsIgnoreCase("TIME")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.TIME, ""));
-                } else if (msg.equalsIgnoreCase("NOOFUSERS")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.NOOFUSERS, ""));
-                } else if (msg.equalsIgnoreCase("GOOGLE")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.GOOGLE, ""));
-                } else if (msg.equalsIgnoreCase("YOUTUBE")) {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.YOUTUBE, ""));
-                } else {
-                    client.sendMsg(new ChatMessage(ChatMessage.Type.MESSAGE, msg));
-                }
-            } catch (IOException e) {
-                System.out.println("Failed to send message: " + e);
+
+            if (msg.equalsIgnoreCase("LOGOUT")) {
+                client.send(new ChatMessage(ChatMessage.Type.LOGOUT, ""));
                 break;
+            }
+
+            switch (msg.toUpperCase()) {
+                case "JOINED":
+                    client.send(new ChatMessage(ChatMessage.Type.JOINED, ""));
+                    break;
+                case "TIME":
+                    client.send(new ChatMessage(ChatMessage.Type.TIME, ""));
+                    break;
+                case "NOOFUSERS":
+                    client.send(new ChatMessage(ChatMessage.Type.NOOFUSERS, ""));
+                    break;
+                case "GOOGLE":
+                    client.send(new ChatMessage(ChatMessage.Type.GOOGLE, ""));
+                    break;
+                case "YOUTUBE":
+                    client.send(new ChatMessage(ChatMessage.Type.YOUTUBE, ""));
+                    break;
+                default:
+                    client.send(new ChatMessage(ChatMessage.Type.MESSAGE, msg));
             }
         }
 
         sc.close();
-        client.shutdown();
     }
 }
